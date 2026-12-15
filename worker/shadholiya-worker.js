@@ -1030,7 +1030,7 @@ var MAX_NAME = 40;
 var MAX_APP = 40;
 var MAX_UID = 128;
 var MAX_BODY_BYTES = 2048;
-var DAILY_FEEDBACK_PER_DEVICE = 20;
+var DAILY_FEEDBACK_PER_DEVICE = 5;
 var PAGE_SIZE2 = 300;
 var MAX_PAGES2 = 3;
 var DEVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
@@ -1164,7 +1164,8 @@ async function handleFeedback({ env, projectId, accessToken, body, nowMs = Date.
     const message = buildMessage({
       title: "\u0631\u0623\u064A \u062C\u062F\u064A\u062F",
       body: `${name}: ${text}`,
-      data: {},
+      // التطبيق بيقرا open ويفتح شاشة الآراء على طول
+      data: { open: "feedback" },
       topic: ADMIN_TOPIC,
       ttlSeconds: parseTtl(env?.MESSAGE_TTL_SECONDS),
       channelId: typeof env?.ANDROID_CHANNEL_ID === "string" ? env.ANDROID_CHANNEL_ID : ""
@@ -1179,7 +1180,30 @@ async function handleFeedback({ env, projectId, accessToken, body, nowMs = Date.
       })
     );
   }
-  return { ok: true, name };
+  const remaining = Math.max(0, DAILY_FEEDBACK_PER_DEVICE - (usedToday + 1));
+  return { ok: true, name, remaining };
+}
+async function handleFeedbackLimits({ env, projectId, accessToken, device, nowMs = Date.now(), fetchImpl = globalThis.fetch }) {
+  const id = cleanDeviceId(device);
+  if (!id) {
+    throw new AppError("a valid device id is required", { status: 400, code: "bad_device" });
+  }
+  const day = cairoDay(nowMs);
+  const result = await firestore2({
+    method: "GET",
+    url: `${documentsBase2(projectId)}/${LIMITS_COLLECTION}/${encodeURIComponent(id)}`,
+    accessToken,
+    fetchImpl,
+    secrets: [env?.SERVICE_ACCOUNT_JSON]
+  });
+  const fields = result.json?.fields ?? {};
+  const used = fields.day?.stringValue === day ? int(fields.count?.integerValue) : 0;
+  return {
+    ok: true,
+    used,
+    limit: DAILY_FEEDBACK_PER_DEVICE,
+    remaining: Math.max(0, DAILY_FEEDBACK_PER_DEVICE - used)
+  };
 }
 async function readDeviceName({ projectId, accessToken, device, fetchImpl = globalThis.fetch, secrets = [] }) {
   const id = cleanDeviceId(device);
@@ -1699,7 +1723,8 @@ async function handleChatSend({ env, projectId, accessToken, body, name = "", no
       const message = buildMessage({
         title: "\u0627\u0644\u0635\u064F\u0651\u062D\u0628\u0629",
         body: `${authorName}: ${text}`.slice(0, 160),
-        data: {},
+        // التطبيق بيقرا open ويفتح شاشة الصُّحبة على طول
+        data: { open: "chat" },
         topic: CHAT_TOPIC,
         ttlSeconds: parseTtl(env?.MESSAGE_TTL_SECONDS),
         channelId: typeof env?.ANDROID_CHANNEL_ID === "string" ? env.ANDROID_CHANNEL_ID : ""
@@ -2330,6 +2355,16 @@ async function handleAdminsRoute(request, env, route) {
   console.log(JSON.stringify({ event: "admin_removed", uid: context.uid, target: result.removed }));
   return jsonResponse(200, result);
 }
+async function handleFeedbackLimitsRoute(request, env) {
+  if (request.method !== "GET") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET" });
+  }
+  const device = new URL(request.url).searchParams.get("device") || "";
+  const serviceAccount = parseServiceAccount(env.SERVICE_ACCOUNT_JSON);
+  const accessToken = await getAccessToken(serviceAccount, { scope: WORKER_SCOPE });
+  const result = await handleFeedbackLimits({ env, projectId: PROJECT_ID, accessToken, device });
+  return jsonResponse(200, result);
+}
 async function handleFeedbackRoute(request, env) {
   if (request.method === "GET") {
     const context = await adminContext(env, request);
@@ -2580,6 +2615,9 @@ var worker = {
       }
       if (url.pathname === "/feedback/close") {
         return await handleFeedbackCloseRoute(request, env);
+      }
+      if (url.pathname === "/feedback/limits") {
+        return await handleFeedbackLimitsRoute(request, env);
       }
       if (url.pathname === "/feedback") {
         return await handleFeedbackRoute(request, env);
