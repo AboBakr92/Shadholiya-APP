@@ -1286,6 +1286,74 @@ async function handleFeedbackClose({ projectId, accessToken, body, nowMs = Date.
   });
   return { ok: true, id, closed };
 }
+async function handleFeedbackDelete({ projectId, accessToken, body, nowMs = Date.now(), fetchImpl = globalThis.fetch, secrets = [] }) {
+  assertSmallBody(body);
+  const base = documentsBase2(projectId);
+  const id = typeof body.id === "string" ? body.id.trim() : "";
+  const day = typeof body.day === "string" ? body.day.trim() : "";
+  if (id) {
+    if (!/^[A-Za-z0-9]{6,64}$/.test(id)) {
+      throw new AppError("a valid opinion id is required", { status: 400, code: "bad_id" });
+    }
+    await firestore2({
+      method: "DELETE",
+      url: `${base}/${FEEDBACK_COLLECTION}/${encodeURIComponent(id)}`,
+      accessToken,
+      fetchImpl,
+      secrets
+    });
+    return { ok: true, deleted: 1, id };
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    throw new AppError("a valid opinion id or day is required", { status: 400, code: "bad_id" });
+  }
+  const from = cairoDayStart(day);
+  const to = from + 864e5;
+  if (!Number.isFinite(from)) {
+    throw new AppError("that day is not valid", { status: 400, code: "bad_id" });
+  }
+  const mask = "mask.fieldPaths=created";
+  const targets = [];
+  let token = "";
+  for (let page = 0; page < 3; page += 1) {
+    const url = `${base}/${FEEDBACK_COLLECTION}?pageSize=300&${mask}` + (token ? `&pageToken=${encodeURIComponent(token)}` : "");
+    const result = await firestore2({ method: "GET", url, accessToken, fetchImpl, secrets });
+    const documents = Array.isArray(result.json?.documents) ? result.json.documents : [];
+    for (const document of documents) {
+      const created = int(document.fields?.created?.integerValue);
+      const name = typeof document.name === "string" ? document.name : "";
+      const docId = name.slice(name.lastIndexOf("/") + 1);
+      if (docId && created >= from && created < to) {
+        targets.push(docId);
+      }
+    }
+    token = typeof result.json?.nextPageToken === "string" ? result.json.nextPageToken : "";
+    if (!token) break;
+  }
+  for (const docId of targets) {
+    await firestore2({
+      method: "DELETE",
+      url: `${base}/${FEEDBACK_COLLECTION}/${encodeURIComponent(docId)}`,
+      accessToken,
+      fetchImpl,
+      secrets
+    });
+  }
+  return { ok: true, deleted: targets.length, day };
+}
+function cairoDayStart(day) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day || ""))) return NaN;
+  const noonUtc = Date.parse(`${day}T12:00:00Z`);
+  if (!Number.isFinite(noonUtc)) return NaN;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: CAIRO_TIME_ZONE,
+    timeZoneName: "longOffset"
+  }).formatToParts(new Date(noonUtc));
+  const raw = parts.find((part) => part.type === "timeZoneName")?.value || "";
+  const match = /GMT([+-])(\d{1,2})(?::(\d{2}))?/.exec(raw);
+  const offset = match ? (match[1] === "-" ? -1 : 1) * ((Number(match[2]) * 60 + Number(match[3] || "0")) * 6e4) : 2 * 36e5;
+  return Date.parse(`${day}T00:00:00Z`) - offset;
+}
 
 // src/stats.js
 var DEVICES_COLLECTION2 = "devices";
@@ -2040,6 +2108,27 @@ async function handleUpdateAnnounceRoute(request, env) {
   console.log(JSON.stringify({ event: "update_announced", uid: context.uid, name: result.name, devices: result.devices }));
   return jsonResponse(200, result);
 }
+async function handleFeedbackDeleteRoute(request, env) {
+  if (request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
+  }
+  const context = await adminContext(env, request);
+  await requireFullAdmin({
+    uid: context.uid,
+    env,
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken
+  });
+  const body = await readJsonBody(request);
+  const result = await handleFeedbackDelete({
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken,
+    body,
+    secrets: [env.SERVICE_ACCOUNT_JSON]
+  });
+  console.log(JSON.stringify({ event: "feedback_deleted", uid: context.uid, deleted: result.deleted }));
+  return jsonResponse(200, result);
+}
 async function handleStatsRoute(request, env) {
   if (request.method !== "GET") {
     return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET" });
@@ -2088,6 +2177,9 @@ var worker = {
       }
       if (url.pathname === "/admins/remove") {
         return await handleAdminsRoute(request, env, "remove");
+      }
+      if (url.pathname === "/feedback/delete") {
+        return await handleFeedbackDeleteRoute(request, env);
       }
       if (url.pathname === "/feedback/close") {
         return await handleFeedbackCloseRoute(request, env);
