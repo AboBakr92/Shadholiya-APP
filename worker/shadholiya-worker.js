@@ -578,7 +578,8 @@ function parseAdminPermissions(document) {
   const role = rawRole.trim() ? rawRole.trim() : FULL_ROLE;
   const canAnnounce = Boolean(fields && fields.canAnnounce && fields.canAnnounce.booleanValue === true);
   const name = fields && fields.name && typeof fields.name.stringValue === "string" ? fields.name.stringValue : "";
-  return { role, canAnnounce, name };
+  const chatWhenClosed = Boolean(fields && fields.chatWhenClosed && fields.chatWhenClosed.booleanValue === true);
+  return { role, canAnnounce, name, chatWhenClosed };
 }
 function decideAdminAccess({ role, canAnnounce }) {
   if (role === FULL_ROLE) return { allowed: true, reason: "full_role" };
@@ -641,7 +642,8 @@ async function checkAdminAccess({
       source: "cache",
       reason: cached.reason,
       role: cached.role,
-      canAnnounce: cached.canAnnounce
+      canAnnounce: cached.canAnnounce,
+      chatWhenClosed: cached.chatWhenClosed
     };
   }
   const result = await readAdminDocument({
@@ -659,6 +661,7 @@ async function checkAdminAccess({
       reason: decision.reason,
       role: result.permissions.role,
       canAnnounce: result.permissions.canAnnounce,
+      chatWhenClosed: result.permissions.chatWhenClosed === true,
       expiresAt: nowMs + ADMIN_CACHE_TTL_MS
     });
     return {
@@ -666,19 +669,21 @@ async function checkAdminAccess({
       source: "firestore",
       reason: decision.reason,
       role: result.permissions.role,
-      canAnnounce: result.permissions.canAnnounce
+      canAnnounce: result.permissions.canAnnounce,
+      chatWhenClosed: result.permissions.chatWhenClosed === true
     };
   }
   if (result.status === "not_found") {
     if (cache2.size >= MAX_CACHE_ENTRIES) cache2.clear();
-    cache2.set(uid, { allowed: false, reason: "not_admin", role: null, canAnnounce: false, expiresAt: nowMs + ADMIN_CACHE_TTL_MS });
-    return { allowed: false, source: "firestore", reason: "not_admin", role: null, canAnnounce: false };
+    cache2.set(uid, { allowed: false, reason: "not_admin", role: null, canAnnounce: false, chatWhenClosed: false, expiresAt: nowMs + ADMIN_CACHE_TTL_MS });
+    return { allowed: false, source: "firestore", reason: "not_admin", role: null, canAnnounce: false, chatWhenClosed: false };
   }
   const listed = parseAdminUids(env?.ADMIN_UIDS).has(uid);
   return {
     allowed: listed,
     source: "fallback_admin_uids",
     reason: listed ? "fallback_listed" : "not_admin",
+    chatWhenClosed: false,
     firestoreError: result.detail
   };
 }
@@ -1685,14 +1690,14 @@ async function handleChatList({ env, after = 0, limit = PAGE_DEFAULT, device = "
   if (since <= 0) list.reverse();
   return { ok: true, visible: true, open: settings.open, items: list };
 }
-async function handleChatSend({ env, projectId, accessToken, body, name = "", nowMs = Date.now(), fetchImpl = globalThis.fetch, secrets = [] }) {
+async function handleChatSend({ env, projectId, accessToken, body, name = "", allowClosed = false, nowMs = Date.now(), fetchImpl = globalThis.fetch, secrets = [] }) {
   const d1 = chatDb(env);
   await ensureSchema(d1);
   const settings = await readSettings(d1);
   if (!settings.visible) {
     throw new AppError("the chat is hidden right now", { status: 403, code: "chat_hidden" });
   }
-  if (!settings.open) {
+  if (!settings.open && !allowClosed) {
     throw new AppError("the chat is read-only right now", { status: 403, code: "chat_closed" });
   }
   const device = cleanDeviceId2(body?.device);
@@ -1794,7 +1799,7 @@ var TAB_KEYS = ["home", "wards", "mutoon", "reminders", "studio", "settings", "s
 var DEFAULT_TABS = {
   home: "\u0627\u0644\u0631\u0626\u064A\u0633\u064A\u0629",
   wards: "\u0627\u0644\u0623\u0648\u0631\u0627\u062F",
-  mutoon: "\u0627\u0644\u0645\u062A\u0648\u0646",
+  mutoon: "\u0627\u0644\u0645\u0643\u062A\u0628\u0629",
   reminders: "\u062A\u0646\u0628\u064A\u0647\u0627\u062A\u064A",
   studio: "\u0627\u0644\u0627\u0633\u062A\u0648\u062F\u064A\u0648",
   settings: "\u0627\u0644\u0625\u0639\u062F\u0627\u062F\u0627\u062A",
@@ -2513,6 +2518,22 @@ async function handleChatRoute(request, env, action) {
     const body2 = await readJsonBody(request);
     const serviceAccount = parseServiceAccount(env.SERVICE_ACCOUNT_JSON);
     const accessToken = await getAccessToken(serviceAccount, { scope: WORKER_SCOPE });
+    let allowClosed = false;
+    const idToken = body2 && typeof body2.idToken === "string" ? body2.idToken.trim() : "";
+    if (idToken) {
+      try {
+        const { uid } = await verifyFirebaseIdToken(idToken, { projectId: PROJECT_ID });
+        const admin = await readAdminDocument({
+          uid,
+          projectId: PROJECT_ID,
+          accessToken,
+          secrets: [env.SERVICE_ACCOUNT_JSON]
+        });
+        allowClosed = admin.status === "found" && admin.permissions?.chatWhenClosed === true;
+      } catch {
+        allowClosed = false;
+      }
+    }
     const name = await readDeviceName({
       projectId: PROJECT_ID,
       accessToken,
@@ -2525,9 +2546,10 @@ async function handleChatRoute(request, env, action) {
       accessToken,
       body: body2,
       name,
+      allowClosed,
       secrets: [env.SERVICE_ACCOUNT_JSON]
     });
-    console.log(JSON.stringify({ event: "chat_sent", id: result2.id }));
+    console.log(JSON.stringify({ event: "chat_sent", id: result2.id, closed_exempt: allowClosed }));
     return jsonResponse(200, result2);
   }
   if (action === "edit") {
