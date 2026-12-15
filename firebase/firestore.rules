@@ -94,16 +94,18 @@ service cloud.firestore {
     }
 
     // الأجهزة: كل جهاز بيسجّل نفسه من غير تسجيل دخول عشان عدّاد الأدمن يبقى حقيقي.
-    // المستند مسموح بأربع حقول بس (firstSeen, lastSeen, versionCode, uid) — مفيش إيميل
-    // ولا اسم ولا موقع. القراءة للأدمن الكامل بس، فمستند الجهاز ما بينزلش على جهاز مستخدم.
+    // المستند مسموح بخمسة حقول بس: firstSeen, lastSeen, versionCode, uid، والاسم
+    // اللي المستخدم كتبه (name، ٤٠ حرف كحد أقصى) — مفيش إيميل ولا رقم ولا موقع. القراءة للأدمن الكامل بس، فمستند الجهاز ما بينزلش على جهاز مستخدم.
     match /devices/{deviceId} {
       allow read: if isFull();
       allow create, update: if deviceId.matches('^[A-Za-z0-9_-]{8,64}$')
-        && request.resource.data.keys().hasOnly(['firstSeen', 'lastSeen', 'versionCode', 'uid'])
+        && request.resource.data.keys().hasOnly(['firstSeen', 'lastSeen', 'versionCode', 'uid', 'name'])
         && request.resource.data.firstSeen is int
         && request.resource.data.lastSeen is int
         && request.resource.data.versionCode is int
-        && request.resource.data.get('uid', '') is string;
+        && request.resource.data.get('uid', '') is string
+        && request.resource.data.get('name', '') is string
+        && request.resource.data.get('name', '').size() <= 40;
       allow delete: if isFull();
     }
 
