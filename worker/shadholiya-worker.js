@@ -1181,6 +1181,18 @@ async function handleFeedback({ env, projectId, accessToken, body, nowMs = Date.
   }
   return { ok: true, name };
 }
+async function readDeviceName({ projectId, accessToken, device, fetchImpl = globalThis.fetch, secrets = [] }) {
+  const id = cleanDeviceId(device);
+  if (!id) return "";
+  const result = await firestore2({
+    method: "GET",
+    url: `${documentsBase2(projectId)}/${DEVICES_COLLECTION}/${encodeURIComponent(id)}`,
+    accessToken,
+    fetchImpl,
+    secrets
+  });
+  return cleanLine(result.json?.fields?.name?.stringValue, MAX_NAME);
+}
 async function handleDevice({ env, projectId, accessToken, body, nowMs = Date.now(), fetchImpl = globalThis.fetch }) {
   assertSmallBody(body);
   const id = cleanDeviceId(body.id);
@@ -1529,6 +1541,280 @@ async function handleUpdateAnnounceSend({ env, projectId, accessToken, body, fet
     throw new AppError(redact(error && error.message, secrets), { status: 502, code: "send_failed" });
   }
   return { ok: true, name: sent.name, devices: devices.length, title, body: text };
+}
+
+// src/chat.js
+var ROOM = "halqa";
+var CHAT_TOPIC = "azkar_suhba";
+var MAX_TEXT2 = 300;
+var MAX_NAME2 = 40;
+var DAILY_LIMIT = 20;
+var MIN_GAP_MS = 5e3;
+var NOTIFY_GAP_MS = 12e4;
+var PAGE_DEFAULT = 50;
+var PAGE_MAX = 100;
+var NO_NAME2 = "\u0628\u062F\u0648\u0646 \u0627\u0633\u0645";
+var DELETED_TEXT = "\u0631\u0633\u0627\u0644\u0629 \u0627\u062A\u062D\u0630\u0641\u062A";
+var DEVICE_ID2 = /^[A-Za-z0-9_-]{8,64}$/;
+var schemaReady = false;
+function chatDb(env) {
+  const d1 = env && env.CHAT_DB;
+  if (!d1 || typeof d1.prepare !== "function") {
+    throw new AppError(
+      "the chat database is not connected (add a D1 binding named CHAT_DB to this Worker)",
+      { status: 503, code: "chat_not_configured" }
+    );
+  }
+  return d1;
+}
+async function ensureSchema(d1) {
+  if (schemaReady) return;
+  await d1.batch([
+    d1.prepare(`CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room TEXT NOT NULL,
+      author_device TEXT NOT NULL,
+      author_uid TEXT NOT NULL DEFAULT '',
+      author_name TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL,
+      created INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0
+    )`),
+    d1.prepare("CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages (room, id)"),
+    d1.prepare("CREATE INDEX IF NOT EXISTS idx_messages_device ON messages (author_device)"),
+    d1.prepare("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"),
+    d1.prepare("CREATE TABLE IF NOT EXISTS bans (device TEXT PRIMARY KEY, at INTEGER NOT NULL, by_uid TEXT)"),
+    d1.prepare("CREATE TABLE IF NOT EXISTS limits (device TEXT PRIMARY KEY, day TEXT NOT NULL, count INTEGER NOT NULL)")
+  ]);
+  schemaReady = true;
+}
+function cleanLine2(value, max) {
+  if (typeof value !== "string") return "";
+  return value.replace(/\s+/g, " ").trim().slice(0, max);
+}
+function cleanText3(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/\r\n/g, "\n").trim().slice(0, MAX_TEXT2);
+}
+function cleanDeviceId2(value) {
+  const id = typeof value === "string" ? value.trim() : "";
+  return DEVICE_ID2.test(id) ? id : "";
+}
+function hasLink(text) {
+  const value = String(text || "");
+  return /:\/\//.test(value) || /\bwww\./i.test(value) || /\b[a-z0-9-]{2,}\.(com|net|org|io|me|app|link|ly|co)\b/i.test(value);
+}
+function cairoDay2(nowMs) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Cairo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date(nowMs));
+  const pick = (type) => parts.find((part) => part.type === type)?.value ?? "";
+  return `${pick("year")}-${pick("month")}-${pick("day")}`;
+}
+async function readSettings(d1) {
+  const rows = await d1.prepare("SELECT key, value FROM settings").all();
+  const map = {};
+  for (const row2 of rows?.results ?? []) map[row2.key] = row2.value;
+  return {
+    visible: map.chat_visible !== "0",
+    open: map.chat_open !== "0",
+    lastNotified: Number.parseInt(map.last_notified || "0", 10) || 0
+  };
+}
+async function writeSetting(d1, key, value) {
+  await d1.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, String(value)).run();
+}
+async function handleChatState({ env }) {
+  const d1 = chatDb(env);
+  await ensureSchema(d1);
+  const settings = await readSettings(d1);
+  return { ok: true, configured: true, visible: settings.visible, open: settings.open };
+}
+async function handleChatList({ env, after = 0, limit = PAGE_DEFAULT }) {
+  const d1 = chatDb(env);
+  await ensureSchema(d1);
+  const settings = await readSettings(d1);
+  if (!settings.visible) {
+    return { ok: true, visible: false, open: settings.open, items: [] };
+  }
+  const size = Math.min(Math.max(Number.parseInt(String(limit), 10) || PAGE_DEFAULT, 1), PAGE_MAX);
+  const since = Number.parseInt(String(after), 10) || 0;
+  const rows = since > 0 ? await d1.prepare("SELECT id, author_name, text, created, deleted FROM messages WHERE room = ? AND id > ? ORDER BY id ASC LIMIT ?").bind(ROOM, since, size).all() : await d1.prepare("SELECT id, author_name, text, created, deleted FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?").bind(ROOM, size).all();
+  const list = (rows?.results ?? []).map((row2) => ({
+    id: row2.id,
+    name: cleanLine2(row2.author_name, MAX_NAME2) || NO_NAME2,
+    text: row2.deleted ? DELETED_TEXT : row2.text,
+    created: row2.created,
+    deleted: row2.deleted === 1
+  }));
+  if (since <= 0) list.reverse();
+  return { ok: true, visible: true, open: settings.open, items: list };
+}
+async function handleChatSend({ env, projectId, accessToken, body, name = "", nowMs = Date.now(), fetchImpl = globalThis.fetch, secrets = [] }) {
+  const d1 = chatDb(env);
+  await ensureSchema(d1);
+  const settings = await readSettings(d1);
+  if (!settings.visible) {
+    throw new AppError("the chat is hidden right now", { status: 403, code: "chat_hidden" });
+  }
+  if (!settings.open) {
+    throw new AppError("the chat is read-only right now", { status: 403, code: "chat_closed" });
+  }
+  const device = cleanDeviceId2(body?.device);
+  if (!device) {
+    throw new AppError("a valid device id is required", { status: 400, code: "bad_device" });
+  }
+  const text = cleanText3(body?.text);
+  if (!text) {
+    throw new AppError("the message is empty", { status: 400, code: "empty_text" });
+  }
+  if (hasLink(text)) {
+    throw new AppError("links are not allowed in the chat", { status: 400, code: "link_not_allowed" });
+  }
+  const banned = await d1.prepare("SELECT 1 AS banned FROM bans WHERE device = ?").bind(device).first();
+  if (banned) {
+    throw new AppError("this device cannot write in the chat", { status: 403, code: "banned" });
+  }
+  const last = await d1.prepare("SELECT created FROM messages WHERE author_device = ? ORDER BY id DESC LIMIT 1").bind(device).first();
+  if (last && nowMs - last.created < MIN_GAP_MS) {
+    throw new AppError("too fast, wait a moment", { status: 429, code: "too_fast" });
+  }
+  const day = cairoDay2(nowMs);
+  const limit = await d1.prepare("SELECT day, count FROM limits WHERE device = ?").bind(device).first();
+  const used = limit && limit.day === day ? limit.count : 0;
+  if (used >= DAILY_LIMIT) {
+    throw new AppError("daily limit reached for this device", { status: 429, code: "too_many" });
+  }
+  const authorName = cleanLine2(name, MAX_NAME2) || NO_NAME2;
+  const result = await d1.prepare(
+    "INSERT INTO messages (room, author_device, author_uid, author_name, text, created, deleted) VALUES (?, ?, ?, ?, ?, ?, 0)"
+  ).bind(ROOM, device, cleanLine2(body?.uid, 128), authorName, text, nowMs).run();
+  const id = result?.meta?.last_row_id ?? null;
+  await d1.prepare("INSERT INTO limits (device, day, count) VALUES (?, ?, ?) ON CONFLICT(device) DO UPDATE SET day = excluded.day, count = excluded.count").bind(device, day, used + 1).run();
+  if (nowMs - settings.lastNotified >= NOTIFY_GAP_MS) {
+    try {
+      const message = buildMessage({
+        title: "\u0627\u0644\u0635\u064F\u0651\u062D\u0628\u0629",
+        body: `${authorName}: ${text}`.slice(0, 160),
+        data: {},
+        topic: CHAT_TOPIC,
+        ttlSeconds: parseTtl(env?.MESSAGE_TTL_SECONDS),
+        channelId: typeof env?.ANDROID_CHANNEL_ID === "string" ? env.ANDROID_CHANNEL_ID : ""
+      });
+      const sent = await sendToTopic({ accessToken, projectId, message, fetchImpl, secrets });
+      await writeSetting(d1, "last_notified", nowMs);
+      console.log(JSON.stringify({ event: "chat_notified", name: sent.name }));
+    } catch (error) {
+      console.error(JSON.stringify({ event: "chat_notify_failed", detail: redact(error && error.message, secrets) }));
+    }
+  }
+  return { ok: true, id, name: authorName };
+}
+async function handleChatDelete({ env, body }) {
+  const d1 = chatDb(env);
+  await ensureSchema(d1);
+  const id = Number.parseInt(String(body?.id ?? ""), 10);
+  if (!Number.isFinite(id) || id <= 0) {
+    throw new AppError("a valid message id is required", { status: 400, code: "bad_id" });
+  }
+  const result = await d1.prepare("UPDATE messages SET deleted = 1, text = ? WHERE id = ? AND room = ?").bind("", id, ROOM).run();
+  const changed = result?.meta?.changes ?? 0;
+  if (changed === 0) {
+    throw new AppError("that message is not there", { status: 404, code: "not_found" });
+  }
+  return { ok: true, id };
+}
+async function handleChatSettings({ env, body }) {
+  const d1 = chatDb(env);
+  await ensureSchema(d1);
+  if (typeof body?.visible === "boolean") {
+    await writeSetting(d1, "chat_visible", body.visible ? "1" : "0");
+  }
+  if (typeof body?.open === "boolean") {
+    await writeSetting(d1, "chat_open", body.open ? "1" : "0");
+  }
+  const settings = await readSettings(d1);
+  return { ok: true, visible: settings.visible, open: settings.open };
+}
+async function handleChatBan({ env, uid, body, nowMs = Date.now() }) {
+  const d1 = chatDb(env);
+  await ensureSchema(d1);
+  const device = cleanDeviceId2(body?.device);
+  if (!device) {
+    throw new AppError("a valid device id is required", { status: 400, code: "bad_device" });
+  }
+  const banned = body?.banned !== false;
+  if (banned) {
+    await d1.prepare("INSERT INTO bans (device, at, by_uid) VALUES (?, ?, ?) ON CONFLICT(device) DO UPDATE SET at = excluded.at, by_uid = excluded.by_uid").bind(device, nowMs, cleanLine2(uid, 128)).run();
+  } else {
+    await d1.prepare("DELETE FROM bans WHERE device = ?").bind(device).run();
+  }
+  return { ok: true, device, banned };
+}
+
+// src/tabs.js
+var TAB_KEYS = ["home", "wards", "mutoon", "reminders", "studio", "settings", "suhba"];
+var DEFAULT_TABS = {
+  home: "\u0627\u0644\u0631\u0626\u064A\u0633\u064A\u0629",
+  wards: "\u0627\u0644\u0623\u0648\u0631\u0627\u062F",
+  mutoon: "\u0627\u0644\u0645\u062A\u0648\u0646",
+  reminders: "\u062A\u0646\u0628\u064A\u0647\u0627\u062A\u064A",
+  studio: "\u0627\u0644\u0627\u0633\u062A\u0648\u062F\u064A\u0648",
+  settings: "\u0627\u0644\u0625\u0639\u062F\u0627\u062F\u0627\u062A",
+  suhba: "\u0627\u0644\u0635\u064F\u0651\u062D\u0628\u0629"
+};
+var MAX_TAB_NAME = 14;
+function cleanTabName(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/\s+/g, " ").trim().slice(0, MAX_TAB_NAME);
+}
+async function ensureTabsTable(d1) {
+  await ensureSchema(d1);
+  await d1.prepare("CREATE TABLE IF NOT EXISTS tabs (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+}
+async function handleTabsGet({ env }) {
+  const d1 = chatDb(env);
+  await ensureTabsTable(d1);
+  const rows = await d1.prepare("SELECT key, value FROM tabs").all();
+  const names = { ...DEFAULT_TABS };
+  for (const row2 of rows?.results ?? []) {
+    if (TAB_KEYS.includes(row2.key) && typeof row2.value === "string" && row2.value.trim()) {
+      names[row2.key] = cleanTabName(row2.value) || DEFAULT_TABS[row2.key];
+    }
+  }
+  return { ok: true, names };
+}
+async function handleTabsSet({ env, body }) {
+  const d1 = chatDb(env);
+  await ensureTabsTable(d1);
+  if (body && body.reset === true) {
+    await d1.prepare("DELETE FROM tabs").run();
+    return { ok: true, names: { ...DEFAULT_TABS } };
+  }
+  const input = body && typeof body.names === "object" && body.names ? body.names : null;
+  if (!input) {
+    throw new AppError("names is required", { status: 400, code: "bad_names" });
+  }
+  for (const [key, value] of Object.entries(input)) {
+    if (!TAB_KEYS.includes(key)) {
+      throw new AppError(`unknown tab "${key}"`, { status: 400, code: "bad_names" });
+    }
+    const name = cleanTabName(value);
+    if (!name) {
+      await d1.prepare("DELETE FROM tabs WHERE key = ?").bind(key).run();
+      continue;
+    }
+    await d1.prepare("INSERT INTO tabs (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, name).run();
+  }
+  const rows = await d1.prepare("SELECT key, value FROM tabs").all();
+  const names = { ...DEFAULT_TABS };
+  for (const row2 of rows?.results ?? []) {
+    if (TAB_KEYS.includes(row2.key)) names[row2.key] = cleanTabName(row2.value) || DEFAULT_TABS[row2.key];
+  }
+  return { ok: true, names };
 }
 
 // src/scheduled.js
@@ -2129,6 +2415,89 @@ async function handleFeedbackDeleteRoute(request, env) {
   console.log(JSON.stringify({ event: "feedback_deleted", uid: context.uid, deleted: result.deleted }));
   return jsonResponse(200, result);
 }
+async function handleChatRoute(request, env, action) {
+  const url = new URL(request.url);
+  if (action === "send" && request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
+  }
+  if ((action === "delete" || action === "settings" || action === "ban") && request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
+  }
+  if (action === "state" || action === "list") {
+    if (request.method !== "GET") {
+      return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET" });
+    }
+    if (action === "state") {
+      return jsonResponse(200, await handleChatState({ env }));
+    }
+    return jsonResponse(200, await handleChatList({
+      env,
+      after: url.searchParams.get("after") || 0,
+      limit: url.searchParams.get("limit") || 50
+    }));
+  }
+  if (action === "send") {
+    const body2 = await readJsonBody(request);
+    const serviceAccount = parseServiceAccount(env.SERVICE_ACCOUNT_JSON);
+    const accessToken = await getAccessToken(serviceAccount, { scope: WORKER_SCOPE });
+    const name = await readDeviceName({
+      projectId: PROJECT_ID,
+      accessToken,
+      device: body2 && body2.device,
+      secrets: [env.SERVICE_ACCOUNT_JSON]
+    }).catch(() => "");
+    const result2 = await handleChatSend({
+      env,
+      projectId: PROJECT_ID,
+      accessToken,
+      body: body2,
+      name,
+      secrets: [env.SERVICE_ACCOUNT_JSON]
+    });
+    console.log(JSON.stringify({ event: "chat_sent", id: result2.id }));
+    return jsonResponse(200, result2);
+  }
+  const context = await adminContext(env, request);
+  await requireFullAdmin({
+    uid: context.uid,
+    env,
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken
+  });
+  const body = await readJsonBody(request);
+  if (action === "delete") {
+    const result2 = await handleChatDelete({ env, body });
+    console.log(JSON.stringify({ event: "chat_deleted", uid: context.uid, id: result2.id }));
+    return jsonResponse(200, result2);
+  }
+  if (action === "settings") {
+    const result2 = await handleChatSettings({ env, body });
+    console.log(JSON.stringify({ event: "chat_settings", uid: context.uid, visible: result2.visible, open: result2.open }));
+    return jsonResponse(200, result2);
+  }
+  const result = await handleChatBan({ env, uid: context.uid, body });
+  console.log(JSON.stringify({ event: "chat_ban", uid: context.uid, banned: result.banned }));
+  return jsonResponse(200, result);
+}
+async function handleTabsRoute(request, env) {
+  if (request.method === "GET") {
+    return jsonResponse(200, await handleTabsGet({ env }));
+  }
+  if (request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET, POST" });
+  }
+  const context = await adminContext(env, request);
+  await requireFullAdmin({
+    uid: context.uid,
+    env,
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken
+  });
+  const body = await readJsonBody(request);
+  const result = await handleTabsSet({ env, body });
+  console.log(JSON.stringify({ event: "tabs_saved", uid: context.uid }));
+  return jsonResponse(200, result);
+}
 async function handleStatsRoute(request, env) {
   if (request.method !== "GET") {
     return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET" });
@@ -2189,6 +2558,27 @@ var worker = {
       }
       if (url.pathname === "/device") {
         return await handleAppWrite(request, env, "device");
+      }
+      if (url.pathname === "/tabs") {
+        return await handleTabsRoute(request, env);
+      }
+      if (url.pathname === "/chat/state") {
+        return await handleChatRoute(request, env, "state");
+      }
+      if (url.pathname === "/chat") {
+        return await handleChatRoute(request, env, "list");
+      }
+      if (url.pathname === "/chat/send") {
+        return await handleChatRoute(request, env, "send");
+      }
+      if (url.pathname === "/chat/delete") {
+        return await handleChatRoute(request, env, "delete");
+      }
+      if (url.pathname === "/chat/settings") {
+        return await handleChatRoute(request, env, "settings");
+      }
+      if (url.pathname === "/chat/ban") {
+        return await handleChatRoute(request, env, "ban");
       }
       if (url.pathname === "/announce-update") {
         return await handleUpdateAnnounceRoute(request, env);
