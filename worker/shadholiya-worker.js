@@ -1767,6 +1767,20 @@ var DEFAULT_TABS = {
   suhba: "\u0627\u0644\u0635\u064F\u0651\u062D\u0628\u0629"
 };
 var MAX_TAB_NAME = 14;
+var DEFAULT_ORDER = ["home", "wards", "mutoon", "reminders", "studio", "suhba", "settings"];
+var ORDER_KEY = "_order";
+function normalizeOrder(input) {
+  const seen = [];
+  if (Array.isArray(input)) {
+    for (const key of input) {
+      if (TAB_KEYS.includes(key) && !seen.includes(key)) seen.push(key);
+    }
+  }
+  for (const key of DEFAULT_ORDER) {
+    if (!seen.includes(key)) seen.push(key);
+  }
+  return seen;
+}
 function cleanTabName(value) {
   if (typeof value !== "string") return "";
   return value.replace(/\s+/g, " ").trim().slice(0, MAX_TAB_NAME);
@@ -1780,19 +1794,28 @@ async function handleTabsGet({ env }) {
   await ensureTabsTable(d1);
   const rows = await d1.prepare("SELECT key, value FROM tabs").all();
   const names = { ...DEFAULT_TABS };
+  let order = [...DEFAULT_ORDER];
   for (const row2 of rows?.results ?? []) {
+    if (row2.key === ORDER_KEY) {
+      order = normalizeOrder(String(row2.value || "").split(","));
+      continue;
+    }
     if (TAB_KEYS.includes(row2.key) && typeof row2.value === "string" && row2.value.trim()) {
       names[row2.key] = cleanTabName(row2.value) || DEFAULT_TABS[row2.key];
     }
   }
-  return { ok: true, names };
+  return { ok: true, names, order };
 }
 async function handleTabsSet({ env, body }) {
   const d1 = chatDb(env);
   await ensureTabsTable(d1);
   if (body && body.reset === true) {
     await d1.prepare("DELETE FROM tabs").run();
-    return { ok: true, names: { ...DEFAULT_TABS } };
+    return { ok: true, names: { ...DEFAULT_TABS }, order: [...DEFAULT_ORDER] };
+  }
+  if (body && body.order !== void 0) {
+    const order2 = normalizeOrder(body.order);
+    await d1.prepare("INSERT INTO tabs (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(ORDER_KEY, order2.join(",")).run();
   }
   const input = body && typeof body.names === "object" && body.names ? body.names : null;
   if (!input) {
@@ -1811,10 +1834,15 @@ async function handleTabsSet({ env, body }) {
   }
   const rows = await d1.prepare("SELECT key, value FROM tabs").all();
   const names = { ...DEFAULT_TABS };
+  let order = [...DEFAULT_ORDER];
   for (const row2 of rows?.results ?? []) {
+    if (row2.key === ORDER_KEY) {
+      order = normalizeOrder(String(row2.value || "").split(","));
+      continue;
+    }
     if (TAB_KEYS.includes(row2.key)) names[row2.key] = cleanTabName(row2.value) || DEFAULT_TABS[row2.key];
   }
-  return { ok: true, names };
+  return { ok: true, names, order };
 }
 
 // src/scheduled.js
