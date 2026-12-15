@@ -1395,6 +1395,74 @@ async function handleStats({ uid, env, projectId, accessToken, fetchImpl = globa
   };
 }
 
+// src/announce.js
+var MAX_TITLE = 120;
+var MAX_BODY = 400;
+var VERSION_DOC = (projectId) => `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents/content/version`;
+async function readVersion({ projectId, accessToken, fetchImpl = globalThis.fetch }) {
+  try {
+    const response = await fetchImpl(VERSION_DOC(projectId), {
+      headers: { authorization: `Bearer ${accessToken}`, accept: "application/json" }
+    });
+    if (!response.ok) return null;
+    const json = await response.json();
+    const fields = json?.fields ?? {};
+    return {
+      latestCode: Number.parseInt(String(fields.latestCode?.integerValue ?? ""), 10) || 0,
+      latestName: typeof fields.latestName?.stringValue === "string" ? fields.latestName.stringValue : ""
+    };
+  } catch {
+    return null;
+  }
+}
+function cleanText2(value, max) {
+  if (typeof value !== "string") return "";
+  return value.replace(/\s+/g, " ").trim().slice(0, max);
+}
+function suggestion(version) {
+  const name = version && version.latestName ? version.latestName : "";
+  return {
+    title: "\u0646\u0633\u062E\u0629 \u062C\u062F\u064A\u062F\u0629",
+    body: name ? `\u0646\u0632\u0644\u062A \u0627\u0644\u0646\u0633\u062E\u0629 ${name} \u0645\u0646 \u0627\u0644\u062A\u0637\u0628\u064A\u0642. \u062D\u062F\u0651\u062B \u0639\u0634\u0627\u0646 \u062A\u0648\u0635\u0644\u0643 \u0627\u0644\u0625\u0636\u0627\u0641\u0627\u062A \u0627\u0644\u062C\u062F\u064A\u062F\u0629.` : "\u0646\u0632\u0644\u062A \u0646\u0633\u062E\u0629 \u062C\u062F\u064A\u062F\u0629 \u0645\u0646 \u0627\u0644\u062A\u0637\u0628\u064A\u0642. \u062D\u062F\u0651\u062B \u0639\u0634\u0627\u0646 \u062A\u0648\u0635\u0644\u0643 \u0627\u0644\u0625\u0636\u0627\u0641\u0627\u062A \u0627\u0644\u062C\u062F\u064A\u062F\u0629."
+  };
+}
+async function handleUpdateAnnouncePreview({ projectId, accessToken, fetchImpl = globalThis.fetch }) {
+  const [devices, version] = await Promise.all([
+    listDevices({ projectId, accessToken, fetchImpl }).catch(() => []),
+    readVersion({ projectId, accessToken, fetchImpl })
+  ]);
+  const text = suggestion(version);
+  return {
+    ok: true,
+    devices: devices.length,
+    latestName: version?.latestName ?? "",
+    title: text.title,
+    body: text.body
+  };
+}
+async function handleUpdateAnnounceSend({ env, projectId, accessToken, body, fetchImpl = globalThis.fetch, secrets = [] }) {
+  const title = cleanText2(body?.title, MAX_TITLE);
+  const text = cleanText2(body?.body, MAX_BODY);
+  if (!title) throw new AppError("the title is empty", { status: 400, code: "empty_title" });
+  if (!text) throw new AppError("the text is empty", { status: 400, code: "empty_body" });
+  const devices = await listDevices({ projectId, accessToken, fetchImpl }).catch(() => []);
+  const message = buildMessage({
+    title,
+    body: text,
+    data: {},
+    topic: TOPIC,
+    ttlSeconds: parseTtl(env?.MESSAGE_TTL_SECONDS),
+    channelId: typeof env?.ANDROID_CHANNEL_ID === "string" ? env.ANDROID_CHANNEL_ID : ""
+  });
+  let sent;
+  try {
+    sent = await sendToTopic({ accessToken, projectId, message, fetchImpl, secrets });
+  } catch (error) {
+    throw new AppError(redact(error && error.message, secrets), { status: 502, code: "send_failed" });
+  }
+  return { ok: true, name: sent.name, devices: devices.length, title, body: text };
+}
+
 // src/scheduled.js
 var CAIRO_TZ = "Africa/Cairo";
 var SCHEDULE_WINDOW_MS = 5 * 60 * 1e3;
@@ -1942,6 +2010,36 @@ async function handleFeedbackCloseRoute(request, env) {
   console.log(JSON.stringify({ event: "feedback_closed", uid: context.uid, id: result.id, closed: result.closed }));
   return jsonResponse(200, result);
 }
+async function handleUpdateAnnounceRoute(request, env) {
+  if (request.method !== "GET" && request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET, POST" });
+  }
+  const context = await adminContext(env, request);
+  await requireFullAdmin({
+    uid: context.uid,
+    env,
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken
+  });
+  if (request.method === "GET") {
+    const result2 = await handleUpdateAnnouncePreview({
+      projectId: PROJECT_ID,
+      accessToken: context.accessToken
+    });
+    console.log(JSON.stringify({ event: "update_announce_preview", uid: context.uid, devices: result2.devices }));
+    return jsonResponse(200, result2);
+  }
+  const body = await readJsonBody(request);
+  const result = await handleUpdateAnnounceSend({
+    env,
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken,
+    body,
+    secrets: [env.SERVICE_ACCOUNT_JSON]
+  });
+  console.log(JSON.stringify({ event: "update_announced", uid: context.uid, name: result.name, devices: result.devices }));
+  return jsonResponse(200, result);
+}
 async function handleStatsRoute(request, env) {
   if (request.method !== "GET") {
     return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET" });
@@ -1999,6 +2097,9 @@ var worker = {
       }
       if (url.pathname === "/device") {
         return await handleAppWrite(request, env, "device");
+      }
+      if (url.pathname === "/announce-update") {
+        return await handleUpdateAnnounceRoute(request, env);
       }
       if (url.pathname === "/stats") {
         return await handleStatsRoute(request, env);
