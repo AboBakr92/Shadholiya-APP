@@ -1,0 +1,167 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function adminData() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function myRole() {
+      return isAdmin() ? adminData().get('role', 'full') : '';
+    }
+    // الكامل: كل الأقسام وكل المفاتيح، من غير أي شرط
+    function isFull() { return myRole() == 'full'; }
+
+    // الأقسام: array في sections، ولو المستند قديم فيه section مفرد بيتقرأ كعنصر واحد
+    function mySections() {
+      let d = adminData();
+      let many = d.get('sections', []);
+      let one = d.get('section', '');
+      return many.size() > 0 ? many : (one != '' ? [one] : []);
+    }
+    function inMySections(docId) {
+      return isFull() || mySections().hasAny([docId]);
+    }
+
+    // المفاتيح: المستند اللي مفيهوش مفاتيح (أدمن قديم) = يضيف بس
+    function canAdd()    { return isFull() || adminData().get('canAdd', true) == true; }
+    function canEdit()   { return isFull() || adminData().get('canEdit', false) == true; }
+    function canDelete() { return isFull() || adminData().get('canDelete', false) == true; }
+    // سماع تسجيلات الشيخ المخفية: الكامل معاه دايمًا، وغيره بالمفتاح
+    function canListenPrivate() {
+      return isFull() || adminData().get('canListenPrivate', false) == true;
+    }
+
+    // شكل مستند القسم: items + version + updated، مفيش أي حقل تاني
+    function docShapeOk() {
+      return request.resource.data.keys().hasOnly(['items', 'version', 'updated'])
+        && request.resource.data.items is list;
+    }
+    // البنود: المسح حسب canDelete، التعديل حسب canEdit، وغير كده إضافة بس
+    function itemsOk() {
+      return resource.data.items is list
+        && (canDelete() || request.resource.data.items.size() >= resource.data.items.size())
+        && (canEdit() || request.resource.data.items.hasAll(resource.data.items));
+    }
+
+    match /admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow list: if isAdmin();
+      allow create, update, delete: if isFull();
+    }
+
+    // الـ manifest بيتكتب مع كل نشرة، ومسموح لأي أدمن عنده قسم واحد على الأقل
+    match /content/manifest {
+      allow read: if true;
+      allow write: if isFull() || mySections().size() > 0;
+    }
+
+    // الإعلانات: الإعلان اللي بيظهر على الرئيسية، والأدمن الكامل (أو اللي عنده canAnnounce) بس اللي بيكتب.
+    match /announcements/{docId} {
+      allow read: if true;
+      allow create: if request.auth != null
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && (isFull() || adminData().get('canAnnounce', false) == true)
+        && request.resource.data.keys().hasOnly(['title', 'body', 'at', 'by'])
+        && request.resource.data.title is string
+        && request.resource.data.body is string
+        && request.resource.data.at is number;
+      allow update, delete: if false;
+    }
+
+    // سجل العمليات: أي أدمن مسجل بيضيف سطر بس، مفيش تعديل ولا مسح، والقراءة للكامل
+    match /audit/{entry} {
+      allow read: if isFull();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['at', 'uid', 'email', 'action', 'section', 'itemTitle', 'extra'])
+        && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // التسجيلات المخفية: مستند لوحده، قراءته لصاحب صلاحية السماع بس.
+    // ده اللي بيخلي «مخفي» يعني مخفي فعلًا: المستند ما بينزلش على جهاز المستخدم العادي.
+    match /content/recordings_private {
+      allow read: if canListenPrivate();
+      // الإنشاء مابيقراش itemsOk (مفيش مستند قديم يتقارن بيه)
+      allow create: if isFull()
+        || (docShapeOk() && inMySections('recordings') && canListenPrivate());
+      allow update: if isFull()
+        || (docShapeOk() && itemsOk() && inMySections('recordings') && canListenPrivate());
+      allow delete: if isFull();
+    }
+
+    // الأجهزة: كل جهاز بيسجّل نفسه من غير تسجيل دخول عشان عدّاد الأدمن يبقى حقيقي.
+    // المستند مسموح بأربع حقول بس (firstSeen, lastSeen, versionCode, uid) — مفيش إيميل
+    // ولا اسم ولا موقع. القراءة للأدمن الكامل بس، فمستند الجهاز ما بينزلش على جهاز مستخدم.
+    match /devices/{deviceId} {
+      allow read: if isFull();
+      allow create, update: if deviceId.matches('^[A-Za-z0-9_-]{8,64}$')
+        && request.resource.data.keys().hasOnly(['firstSeen', 'lastSeen', 'versionCode', 'uid'])
+        && request.resource.data.firstSeen is int
+        && request.resource.data.lastSeen is int
+        && request.resource.data.versionCode is int
+        && request.resource.data.get('uid', '') is string;
+      allow delete: if isFull();
+    }
+
+
+    // القلوب: مستند واحد لكل (نوع العنصر + معرّفه + معرّف الجهاز)، فمستحيل يتكرر
+    // القلب من نفس الجهاز. مفتوح للقراءة عشان العدّاد يشتغل على كل الأجهزة
+    // من غير تسجيل دخول، والكتابة على شكل مستند ثابت (t, i, d, at) بس.
+    match /likes/{likeId} {
+      allow read: if true;
+      allow create: if likeId.matches('^[a-z_]{3,24}__[A-Za-z0-9_-]{1,64}__[A-Za-z0-9_-]{8,64}$')
+        && request.resource.data.keys().hasOnly(['k', 'd', 'at'])
+        && request.resource.data.k is string
+        && request.resource.data.d is string
+        && request.resource.data.at is int
+        && likeId == request.resource.data.k + '__' + request.resource.data.d;
+      // الضغط التاني بيمسح قلب الجهاز نفسه
+      allow delete: if true;
+      allow update: if false;
+    }
+
+    // طلبات التحديث: كل جهاز بيسجّل طلبه بنفسه من غير تسجيل دخول (زي الأجهزة)،
+    // والمستند خمس حقول بس: معرّف الجهاز، رقم النسخة اللي عليه، اسمها، وقت الطلب،
+    // ومفتاح «اتبلّغ». مفيش إيميل ولا اسم ولا أي بيانات شخصية. القراءة للأدمن الكامل،
+    // والـworker (حساب الخدمة) هو اللي بيقلب المفتاح وبيبعت الإشعار.
+    match /update_requests/{deviceId} {
+      allow read: if isFull();
+      allow create, update: if deviceId.matches('^[A-Za-z0-9_-]{8,64}$')
+        && request.resource.data.keys().hasOnly(['d', 'code', 'name', 'at', 'notified', 'uid'])
+        && request.resource.data.d == deviceId
+        && request.resource.data.code is int
+        && request.resource.data.at is int
+        && request.resource.data.get('uid', '') is string
+        && request.resource.data.notified == false;
+      allow delete: if isFull();
+    }
+
+    // مستندات المحتوى: أضف/عدّل/امسح حسب المفاتيح، وجوه أقسام الأدمن بس
+    match /content/{docId} {
+      // recordings_private ليه قاعدة لوحده فوق؛ هنا بنستثنيه عشان ما يتفتحش للكل
+      allow read: if docId != 'recordings_private';
+      allow create: if isFull() || (docShapeOk() && canAdd() && inMySections(docId));
+      allow update: if isFull() || (docShapeOk() && itemsOk() && inMySections(docId));
+      allow delete: if isFull() || (canDelete() && inMySections(docId));
+    }
+    // آراء المستخدمين: أي حد يكتب، والقراءة والتعديل للأدمن بس
+    match /feedback/{docId} {
+      allow create: if request.resource.data.keys().hasOnly(
+                        ['text', 'name', 'created', 'app', 'code', 'device', 'status'])
+                    && request.resource.data.text is string
+                    && request.resource.data.text.size() > 0
+                    && request.resource.data.text.size() <= 2000
+                    && request.resource.data.name is string
+                    && request.resource.data.name.size() <= 60
+                    && request.resource.data.created is number
+                    && request.resource.data.status == 'new';
+      allow read: if isAdmin();
+      allow update, delete: if isFull();
+    }
+
+  }
+}
