@@ -1242,7 +1242,7 @@ async function listFeedback({ projectId, accessToken, fetchImpl = globalThis.fet
     "mask.fieldPaths=created",
     "mask.fieldPaths=app",
     "mask.fieldPaths=code",
-    "mask.fieldPaths.closed"
+    "mask.fieldPaths=closed"
   ].join("&");
   const url = `${base}/${FEEDBACK_COLLECTION}?pageSize=${limit}&orderBy=${encodeURIComponent("created desc")}&${mask}`;
   const result = await firestore2({ method: "GET", url, accessToken, fetchImpl, secrets });
