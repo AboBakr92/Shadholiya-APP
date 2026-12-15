@@ -1884,6 +1884,50 @@ async function handleTabsSet({ env, body }) {
   return { ok: true, names, order };
 }
 
+// src/texts.js
+var MAX_TEXT3 = 400;
+var KEY_RE = /^[a-z][a-z0-9_]{0,63}$/;
+function cleanText4(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/\r\n?/g, "\n").trim().slice(0, MAX_TEXT3);
+}
+async function ensureTextsTable(d1) {
+  await ensureSchema(d1);
+  await d1.prepare("CREATE TABLE IF NOT EXISTS texts (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+}
+async function handleTextsGet({ env }) {
+  const d1 = chatDb(env);
+  await ensureTextsTable(d1);
+  const rows = await d1.prepare("SELECT key, value FROM texts").all();
+  const texts = {};
+  for (const row2 of rows?.results ?? []) {
+    if (!KEY_RE.test(row2.key) || typeof row2.value !== "string") continue;
+    const value = cleanText4(row2.value);
+    if (value) texts[row2.key] = value;
+  }
+  return { ok: true, texts };
+}
+async function handleTextsSet({ env, body }) {
+  const d1 = chatDb(env);
+  await ensureTextsTable(d1);
+  if (body && body.reset === true) {
+    await d1.prepare("DELETE FROM texts").run();
+    return { ok: true, texts: {} };
+  }
+  const input = body && typeof body.texts === "object" && body.texts ? body.texts : null;
+  if (!input) throw new AppError("texts is required", { status: 400, code: "bad_texts" });
+  for (const [key, value] of Object.entries(input)) {
+    if (!KEY_RE.test(key)) throw new AppError(`unknown text "${key}"`, { status: 400, code: "bad_texts" });
+    const text = cleanText4(value);
+    if (!text) {
+      await d1.prepare("DELETE FROM texts WHERE key = ?").bind(key).run();
+      continue;
+    }
+    await d1.prepare("INSERT INTO texts (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, text).run();
+  }
+  return await handleTextsGet({ env });
+}
+
 // src/scheduled.js
 var CAIRO_TZ = "Africa/Cairo";
 var SCHEDULE_WINDOW_MS = 5 * 60 * 1e3;
@@ -2599,6 +2643,25 @@ async function handleTabsRoute(request, env) {
   console.log(JSON.stringify({ event: "tabs_saved", uid: context.uid }));
   return jsonResponse(200, result);
 }
+async function handleTextsRoute(request, env) {
+  if (request.method === "GET") {
+    return jsonResponse(200, await handleTextsGet({ env }));
+  }
+  if (request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET, POST" });
+  }
+  const context = await adminContext(env, request);
+  await requireFullAdmin({
+    uid: context.uid,
+    env,
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken
+  });
+  const body = await readJsonBody(request);
+  const result = await handleTextsSet({ env, body });
+  console.log(JSON.stringify({ event: "texts_saved", uid: context.uid }));
+  return jsonResponse(200, result);
+}
 async function handleStatsRoute(request, env) {
   if (request.method !== "GET") {
     return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET" });
@@ -2665,6 +2728,9 @@ var worker = {
       }
       if (url.pathname === "/tabs") {
         return await handleTabsRoute(request, env);
+      }
+      if (url.pathname === "/texts") {
+        return await handleTextsRoute(request, env);
       }
       if (url.pathname === "/chat/state") {
         return await handleChatRoute(request, env, "state");
