@@ -1003,11 +1003,29 @@ async function handleAdminsRemove({ uid, env, projectId, accessToken, body, fetc
   return { ok: true, removed: target };
 }
 
+// src/config.js
+var PROJECT_ID = "shadholiya";
+var TOPIC = "azkar";
+var ADMIN_TOPIC = "azkar_admins";
+var DATASTORE_SCOPE = "https://www.googleapis.com/auth/datastore";
+var WORKER_SCOPE = `${FCM_SCOPE} ${DATASTORE_SCOPE}`;
+var IDENTITY_SCOPE = "https://www.googleapis.com/auth/identitytoolkit";
+var ADMIN_SCOPE = `${WORKER_SCOPE} ${IDENTITY_SCOPE}`;
+var DEFAULT_TTL_SECONDS = 3600;
+var TEST_TITLE = "\u0627\u062E\u062A\u0628\u0627\u0631";
+var TEST_BODY = "\u0644\u0648 \u0648\u0635\u0644\u0643 \u0627\u0644\u0625\u0634\u0639\u0627\u0631 \u062F\u0647\u060C \u0627\u0644\u0625\u0631\u0633\u0627\u0644 \u0634\u063A\u0627\u0644.";
+function parseTtl(raw) {
+  const value = Number.parseInt(String(raw ?? ""), 10);
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_TTL_SECONDS;
+  return value;
+}
+
 // src/app-data.js
 var FEEDBACK_COLLECTION = "feedback";
 var DEVICES_COLLECTION = "devices";
 var LIMITS_COLLECTION = "feedback_limits";
 var MAX_TEXT = 500;
+var NO_NAME = "\u0628\u062F\u0648\u0646 \u0627\u0633\u0645";
 var MAX_NAME = 40;
 var MAX_APP = 40;
 var MAX_UID = 128;
@@ -1112,10 +1130,19 @@ async function handleFeedback({ env, projectId, accessToken, body, nowMs = Date.
   if (usedToday >= DAILY_FEEDBACK_PER_DEVICE) {
     throw new AppError("too many opinions from this device today", { status: 429, code: "too_many" });
   }
+  const deviceDoc = await firestore2({
+    method: "GET",
+    url: `${base}/${DEVICES_COLLECTION}/${encodeURIComponent(device)}`,
+    accessToken,
+    fetchImpl,
+    secrets
+  });
+  const deviceName = cleanLine(deviceDoc.json?.fields?.name?.stringValue, MAX_NAME);
+  const name = cleanLine(body.name, MAX_NAME) || deviceName || NO_NAME;
   const doc = {
     fields: {
       text: stringField(text),
-      name: stringField(cleanLine(body.name, MAX_NAME)),
+      name: stringField(name),
       created: intField(nowMs),
       app: stringField(cleanLine(body.app, MAX_APP)),
       code: intField(int(body.code)),
@@ -1133,7 +1160,26 @@ async function handleFeedback({ env, projectId, accessToken, body, nowMs = Date.
     fetchImpl,
     secrets
   });
-  return { ok: true };
+  try {
+    const message = buildMessage({
+      title: "\u0631\u0623\u064A \u062C\u062F\u064A\u062F",
+      body: `${name}: ${text}`,
+      data: {},
+      topic: ADMIN_TOPIC,
+      ttlSeconds: parseTtl(env?.MESSAGE_TTL_SECONDS),
+      channelId: typeof env?.ANDROID_CHANNEL_ID === "string" ? env.ANDROID_CHANNEL_ID : ""
+    });
+    const sent = await sendToTopic({ accessToken, projectId, message, fetchImpl, secrets });
+    console.log(JSON.stringify({ event: "feedback_notified", name: sent.name }));
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "feedback_notify_failed",
+        detail: redact(error && error.message, secrets)
+      })
+    );
+  }
+  return { ok: true, name };
 }
 async function handleDevice({ env, projectId, accessToken, body, nowMs = Date.now(), fetchImpl = globalThis.fetch }) {
   assertSmallBody(body);
@@ -1318,23 +1364,6 @@ async function handleStats({ uid, env, projectId, accessToken, fetchImpl = globa
       devicesError: devices === null
     }
   };
-}
-
-// src/config.js
-var PROJECT_ID = "shadholiya";
-var TOPIC = "azkar";
-var ADMIN_TOPIC = "azkar_admins";
-var DATASTORE_SCOPE = "https://www.googleapis.com/auth/datastore";
-var WORKER_SCOPE = `${FCM_SCOPE} ${DATASTORE_SCOPE}`;
-var IDENTITY_SCOPE = "https://www.googleapis.com/auth/identitytoolkit";
-var ADMIN_SCOPE = `${WORKER_SCOPE} ${IDENTITY_SCOPE}`;
-var DEFAULT_TTL_SECONDS = 3600;
-var TEST_TITLE = "\u0627\u062E\u062A\u0628\u0627\u0631";
-var TEST_BODY = "\u0644\u0648 \u0648\u0635\u0644\u0643 \u0627\u0644\u0625\u0634\u0639\u0627\u0631 \u062F\u0647\u060C \u0627\u0644\u0625\u0631\u0633\u0627\u0644 \u0634\u063A\u0627\u0644.";
-function parseTtl(raw) {
-  const value = Number.parseInt(String(raw ?? ""), 10);
-  if (!Number.isFinite(value) || value <= 0) return DEFAULT_TTL_SECONDS;
-  return value;
 }
 
 // src/scheduled.js
