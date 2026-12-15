@@ -1188,6 +1188,29 @@ async function listDevices({ projectId, accessToken, fetchImpl = globalThis.fetc
   }
   return out;
 }
+async function listFeedback({ projectId, accessToken, fetchImpl = globalThis.fetch, secrets = [], limit = 100 }) {
+  const base = documentsBase2(projectId);
+  const mask = [
+    "mask.fieldPaths=text",
+    "mask.fieldPaths=name",
+    "mask.fieldPaths=created",
+    "mask.fieldPaths=app",
+    "mask.fieldPaths=code"
+  ].join("&");
+  const url = `${base}/${FEEDBACK_COLLECTION}?pageSize=${limit}&orderBy=${encodeURIComponent("created desc")}&${mask}`;
+  const result = await firestore2({ method: "GET", url, accessToken, fetchImpl, secrets });
+  const documents = Array.isArray(result.json?.documents) ? result.json.documents : [];
+  return documents.map((document) => {
+    const fields = document.fields ?? {};
+    return {
+      text: cleanText(fields.text?.stringValue),
+      name: cleanLine(fields.name?.stringValue, MAX_NAME),
+      created: int(fields.created?.integerValue),
+      app: cleanLine(fields.app?.stringValue, MAX_APP),
+      code: int(fields.code?.integerValue)
+    };
+  });
+}
 
 // src/stats.js
 var DEVICES_COLLECTION2 = "devices";
@@ -1799,6 +1822,33 @@ async function handleAdminsRoute(request, env, route) {
   console.log(JSON.stringify({ event: "admin_removed", uid: context.uid, target: result.removed }));
   return jsonResponse(200, result);
 }
+async function handleFeedbackRoute(request, env) {
+  if (request.method === "GET") {
+    const context = await adminContext(env, request);
+    await requireFullAdmin({
+      uid: context.uid,
+      env,
+      projectId: PROJECT_ID,
+      accessToken: context.accessToken
+    });
+    const items = await listFeedback({
+      projectId: PROJECT_ID,
+      accessToken: context.accessToken,
+      secrets: [env.SERVICE_ACCOUNT_JSON]
+    });
+    console.log(JSON.stringify({ event: "feedback_listed", uid: context.uid, count: items.length }));
+    return jsonResponse(200, { ok: true, items });
+  }
+  if (request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "GET, POST" });
+  }
+  const body = await readJsonBody(request);
+  const serviceAccount = parseServiceAccount(env.SERVICE_ACCOUNT_JSON);
+  const accessToken = await getAccessToken(serviceAccount, { scope: WORKER_SCOPE });
+  const result = await handleFeedback({ env, projectId: PROJECT_ID, accessToken, body });
+  console.log(JSON.stringify({ event: "feedback_saved", ok: true }));
+  return jsonResponse(200, result);
+}
 async function handleAppWrite(request, env, kind) {
   if (request.method !== "POST") {
     return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
@@ -1861,7 +1911,7 @@ var worker = {
         return await handleAdminsRoute(request, env, "remove");
       }
       if (url.pathname === "/feedback") {
-        return await handleAppWrite(request, env, "feedback");
+        return await handleFeedbackRoute(request, env);
       }
       if (url.pathname === "/device") {
         return await handleAppWrite(request, env, "device");
