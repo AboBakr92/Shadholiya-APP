@@ -1234,28 +1234,57 @@ async function listDevices({ projectId, accessToken, fetchImpl = globalThis.fetc
   }
   return out;
 }
-async function listFeedback({ projectId, accessToken, fetchImpl = globalThis.fetch, secrets = [], limit = 100 }) {
+async function listFeedback({ projectId, accessToken, fetchImpl = globalThis.fetch, secrets = [], limit = 100, closed = false }) {
   const base = documentsBase2(projectId);
   const mask = [
     "mask.fieldPaths=text",
     "mask.fieldPaths=name",
     "mask.fieldPaths=created",
     "mask.fieldPaths=app",
-    "mask.fieldPaths=code"
+    "mask.fieldPaths=code",
+    "mask.fieldPaths.closed"
   ].join("&");
   const url = `${base}/${FEEDBACK_COLLECTION}?pageSize=${limit}&orderBy=${encodeURIComponent("created desc")}&${mask}`;
   const result = await firestore2({ method: "GET", url, accessToken, fetchImpl, secrets });
   const documents = Array.isArray(result.json?.documents) ? result.json.documents : [];
-  return documents.map((document) => {
+  const items = documents.map((document) => {
     const fields = document.fields ?? {};
+    const name = typeof document.name === "string" ? document.name : "";
     return {
+      id: name.slice(name.lastIndexOf("/") + 1),
       text: cleanText(fields.text?.stringValue),
       name: cleanLine(fields.name?.stringValue, MAX_NAME),
       created: int(fields.created?.integerValue),
       app: cleanLine(fields.app?.stringValue, MAX_APP),
-      code: int(fields.code?.integerValue)
+      code: int(fields.code?.integerValue),
+      closed: fields.closed?.booleanValue === true
     };
   });
+  return items.filter((item) => item.closed === closed);
+}
+async function handleFeedbackClose({ projectId, accessToken, body, nowMs = Date.now(), fetchImpl = globalThis.fetch, secrets = [] }) {
+  assertSmallBody(body);
+  const id = typeof body.id === "string" ? body.id.trim() : "";
+  if (!/^[A-Za-z0-9]{6,64}$/.test(id)) {
+    throw new AppError("a valid opinion id is required", { status: 400, code: "bad_id" });
+  }
+  const closed = body.closed !== false;
+  const fields = { closed: { booleanValue: closed } };
+  const paths = ["closed"];
+  if (closed) {
+    fields.closedAt = intField(nowMs);
+    paths.push("closedAt");
+  }
+  const mask = paths.map((path) => `updateMask.fieldPaths=${path}`).join("&");
+  await firestore2({
+    method: "PATCH",
+    url: `${documentsBase2(projectId)}/${FEEDBACK_COLLECTION}/${encodeURIComponent(id)}?${mask}`,
+    accessToken,
+    body: { fields },
+    fetchImpl,
+    secrets
+  });
+  return { ok: true, id, closed };
 }
 
 // src/stats.js
@@ -1860,12 +1889,14 @@ async function handleFeedbackRoute(request, env) {
       projectId: PROJECT_ID,
       accessToken: context.accessToken
     });
+    const closed = new URL(request.url).searchParams.get("closed") === "1";
     const items = await listFeedback({
       projectId: PROJECT_ID,
       accessToken: context.accessToken,
-      secrets: [env.SERVICE_ACCOUNT_JSON]
+      secrets: [env.SERVICE_ACCOUNT_JSON],
+      closed
     });
-    console.log(JSON.stringify({ event: "feedback_listed", uid: context.uid, count: items.length }));
+    console.log(JSON.stringify({ event: "feedback_listed", uid: context.uid, count: items.length, closed }));
     return jsonResponse(200, { ok: true, items });
   }
   if (request.method !== "POST") {
@@ -1888,6 +1919,27 @@ async function handleAppWrite(request, env, kind) {
   const shared = { env, projectId: PROJECT_ID, accessToken, body };
   const result = kind === "feedback" ? await handleFeedback(shared) : await handleDevice(shared);
   console.log(JSON.stringify({ event: kind === "feedback" ? "feedback_saved" : "device_saved", ok: true }));
+  return jsonResponse(200, result);
+}
+async function handleFeedbackCloseRoute(request, env) {
+  if (request.method !== "POST") {
+    return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
+  }
+  const context = await adminContext(env, request);
+  await requireFullAdmin({
+    uid: context.uid,
+    env,
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken
+  });
+  const body = await readJsonBody(request);
+  const result = await handleFeedbackClose({
+    projectId: PROJECT_ID,
+    accessToken: context.accessToken,
+    body,
+    secrets: [env.SERVICE_ACCOUNT_JSON]
+  });
+  console.log(JSON.stringify({ event: "feedback_closed", uid: context.uid, id: result.id, closed: result.closed }));
   return jsonResponse(200, result);
 }
 async function handleStatsRoute(request, env) {
@@ -1938,6 +1990,9 @@ var worker = {
       }
       if (url.pathname === "/admins/remove") {
         return await handleAdminsRoute(request, env, "remove");
+      }
+      if (url.pathname === "/feedback/close") {
+        return await handleFeedbackCloseRoute(request, env);
       }
       if (url.pathname === "/feedback") {
         return await handleFeedbackRoute(request, env);
