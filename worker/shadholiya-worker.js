@@ -1602,7 +1602,8 @@ async function ensureSchema(d1) {
       author_name TEXT NOT NULL DEFAULT '',
       text TEXT NOT NULL,
       created INTEGER NOT NULL,
-      deleted INTEGER NOT NULL DEFAULT 0
+      deleted INTEGER NOT NULL DEFAULT 0,
+      edited INTEGER NOT NULL DEFAULT 0
     )`),
     d1.prepare("CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages (room, id)"),
     d1.prepare("CREATE INDEX IF NOT EXISTS idx_messages_device ON messages (author_device)"),
@@ -1610,6 +1611,10 @@ async function ensureSchema(d1) {
     d1.prepare("CREATE TABLE IF NOT EXISTS bans (device TEXT PRIMARY KEY, at INTEGER NOT NULL, by_uid TEXT)"),
     d1.prepare("CREATE TABLE IF NOT EXISTS limits (device TEXT PRIMARY KEY, day TEXT NOT NULL, count INTEGER NOT NULL)")
   ]);
+  try {
+    await d1.prepare("ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0").run();
+  } catch {
+  }
   schemaReady = true;
 }
 function cleanLine2(value, max) {
@@ -1657,7 +1662,7 @@ async function handleChatState({ env }) {
   const settings = await readSettings(d1);
   return { ok: true, configured: true, visible: settings.visible, open: settings.open };
 }
-async function handleChatList({ env, after = 0, limit = PAGE_DEFAULT }) {
+async function handleChatList({ env, after = 0, limit = PAGE_DEFAULT, device = "" }) {
   const d1 = chatDb(env);
   await ensureSchema(d1);
   const settings = await readSettings(d1);
@@ -1666,13 +1671,16 @@ async function handleChatList({ env, after = 0, limit = PAGE_DEFAULT }) {
   }
   const size = Math.min(Math.max(Number.parseInt(String(limit), 10) || PAGE_DEFAULT, 1), PAGE_MAX);
   const since = Number.parseInt(String(after), 10) || 0;
-  const rows = since > 0 ? await d1.prepare("SELECT id, author_name, text, created, deleted FROM messages WHERE room = ? AND id > ? ORDER BY id ASC LIMIT ?").bind(ROOM, since, size).all() : await d1.prepare("SELECT id, author_name, text, created, deleted FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?").bind(ROOM, size).all();
+  const rows = since > 0 ? await d1.prepare("SELECT id, author_device, author_name, text, created, deleted, edited FROM messages WHERE room = ? AND id > ? ORDER BY id ASC LIMIT ?").bind(ROOM, since, size).all() : await d1.prepare("SELECT id, author_device, author_name, text, created, deleted, edited FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?").bind(ROOM, size).all();
+  const mineId = cleanDeviceId2(device);
   const list = (rows?.results ?? []).map((row2) => ({
     id: row2.id,
     name: cleanLine2(row2.author_name, MAX_NAME2) || NO_NAME2,
     text: row2.deleted ? DELETED_TEXT : row2.text,
     created: row2.created,
-    deleted: row2.deleted === 1
+    deleted: row2.deleted === 1,
+    edited: row2.edited === 1,
+    mine: mineId !== "" && row2.author_device === mineId
   }));
   if (since <= 0) list.reverse();
   return { ok: true, visible: true, open: settings.open, items: list };
@@ -1752,6 +1760,7 @@ async function handleChatDelete({ env, body }) {
   }
   return { ok: true, id };
 }
+var EDIT_WINDOW_MS = 10 * 60 * 1e3;
 async function handleChatSettings({ env, body }) {
   const d1 = chatDb(env);
   await ensureSchema(d1);
@@ -2483,7 +2492,7 @@ async function handleChatRoute(request, env, action) {
   if (action === "send" && request.method !== "POST") {
     return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
   }
-  if ((action === "delete" || action === "settings" || action === "ban") && request.method !== "POST") {
+  if ((action === "delete" || action === "settings" || action === "ban" || action === "edit") && request.method !== "POST") {
     return jsonResponse(405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
   }
   if (action === "state" || action === "list") {
@@ -2496,7 +2505,8 @@ async function handleChatRoute(request, env, action) {
     return jsonResponse(200, await handleChatList({
       env,
       after: url.searchParams.get("after") || 0,
-      limit: url.searchParams.get("limit") || 50
+      limit: url.searchParams.get("limit") || 50,
+      device: url.searchParams.get("device") || ""
     }));
   }
   if (action === "send") {
@@ -2518,6 +2528,12 @@ async function handleChatRoute(request, env, action) {
       secrets: [env.SERVICE_ACCOUNT_JSON]
     });
     console.log(JSON.stringify({ event: "chat_sent", id: result2.id }));
+    return jsonResponse(200, result2);
+  }
+  if (action === "edit") {
+    const editBody = await readJsonBody(request);
+    const result2 = await handleChatEdit({ env, body: editBody });
+    console.log(JSON.stringify({ event: "chat_edited", id: result2.id }));
     return jsonResponse(200, result2);
   }
   const context = await adminContext(env, request);
@@ -2636,6 +2652,9 @@ var worker = {
       }
       if (url.pathname === "/chat/send") {
         return await handleChatRoute(request, env, "send");
+      }
+      if (url.pathname === "/chat/edit") {
+        return await handleChatRoute(request, env, "edit");
       }
       if (url.pathname === "/chat/delete") {
         return await handleChatRoute(request, env, "delete");
